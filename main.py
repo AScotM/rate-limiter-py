@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Concurrent rate limiting and workload diagnostics."""
 
 import argparse
 import collections
 import json
 import math
-import random
+import csv
+import io
 import statistics
 import sys
 import threading
@@ -29,7 +32,6 @@ class _Waiter:
 class RateLimiter:
     MIN_SLEEP = 0.0001
     CANCEL_POLL_INTERVAL = 0.05
-    EPSILON = 1e-10
 
     def __init__(self, rate_per_second: Number, capacity: Number):
         self.rate = self._positive_number(rate_per_second, "Rate")
@@ -104,9 +106,10 @@ class RateLimiter:
             self._refill_locked()
 
     def _enough_locked(self, count: float) -> bool:
-        return self.tokens >= count or math.isclose(
-            self.tokens, count, rel_tol=1e-12, abs_tol=1e-12
-        )
+        return self.tokens >= count
+
+    def _delay_locked(self, count: float) -> float:
+        return max(0.0, count - self.tokens) / self.rate
 
     def _grant_locked(self, count: float) -> None:
         self.tokens = max(0.0, self.tokens - count)
@@ -123,8 +126,8 @@ class RateLimiter:
         return False
 
     def consume(self, count: Number = 1) -> bool:
-        amount = self._validate_count(count)
         with self._condition:
+            amount = self._validate_count(count)
             return self._try_consume_locked(amount)
 
     def allow_request(self) -> bool:
@@ -139,15 +142,18 @@ class RateLimiter:
         max_wait_seconds: Optional[Number] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> bool:
-        amount = self._validate_count(count)
         timeout = self._validate_max_wait(max_wait_seconds)
         if cancel_event is not None and not isinstance(cancel_event, threading.Event):
             raise TypeError("cancel_event must be a threading.Event")
         entered = time.monotonic()
         deadline = None if timeout is None else entered + timeout
         with self._condition:
+            amount = self._validate_count(count)
             if cancel_event is not None and cancel_event.is_set():
                 self.total_cancellations += 1
+                return False
+            if timeout != 0 and deadline is not None and time.monotonic() >= deadline:
+                self.total_timeouts += 1
                 return False
             if self._try_consume_locked(amount):
                 return True
@@ -165,17 +171,16 @@ class RateLimiter:
                     if cancel_event is not None and cancel_event.is_set():
                         self.total_cancellations += 1
                         return False
+                    if deadline is not None and now >= deadline:
+                        self.total_timeouts += 1
+                        return False
                     if self._queue[0] is waiter and self._enough_locked(amount):
                         self._grant_locked(amount)
                         self.total_wait_successes += 1
                         self.total_wait_seconds += now - entered
                         return True
-                    if deadline is not None and now >= deadline:
-                        self.total_timeouts += 1
-                        return False
                     if self._queue[0] is waiter:
-                        needed = max(0.0, amount - self.tokens)
-                        delay = max(self.MIN_SLEEP, needed / self.rate)
+                        delay = max(self.MIN_SLEEP, self._delay_locked(amount))
                     else:
                         delay = None
                     if deadline is not None:
@@ -186,7 +191,7 @@ class RateLimiter:
                             delay, self.CANCEL_POLL_INTERVAL
                         )
                     self.total_wait_loops += 1
-                    self._condition.wait(timeout=delay)
+                    self._condition.wait(timeout=None if delay is None else min(delay, threading.TIMEOUT_MAX))
             finally:
                 self._queue.remove(waiter)
                 self._condition.notify_all()
@@ -215,7 +220,7 @@ class RateLimiter:
     def is_full(self) -> bool:
         with self._condition:
             self._refill_locked()
-            return math.isclose(self.tokens, self.capacity, rel_tol=1e-12, abs_tol=1e-12)
+            return self.tokens >= self.capacity
 
     def get_capacity(self) -> float:
         with self._condition:
@@ -226,8 +231,8 @@ class RateLimiter:
             return self.rate
 
     def get_wait_time(self, count: Number = 1) -> float:
-        amount = self._validate_count(count)
         with self._condition:
+            amount = self._validate_count(count)
             self._refill_locked()
             queued = sum(item.count for item in self._queue)
             deficit = max(0.0, queued + amount - self.tokens)
@@ -454,6 +459,199 @@ def demo(rate: float, capacity: float, requests: int, workers: int, timeout: flo
     return 0
 
 
+class SlidingWindowLimiter(RateLimiter):
+    """Weighted rolling-window budget; rate controls the window duration."""
+
+    def __init__(self, rate_per_second, capacity):
+        super().__init__(rate_per_second, capacity)
+        self._history = collections.deque()
+
+    def _refill_locked(self, now=None):
+        now = time.monotonic() if now is None else now
+        window = self.capacity / self.rate
+        while self._history and now - self._history[0][0] >= window:
+            self._history.popleft()
+        self.tokens = max(0.0, self.capacity - math.fsum(x[1] for x in self._history))
+        self.last_refill = now
+
+    def _grant_locked(self, count):
+        self._history.append((time.monotonic(), count))
+        super()._grant_locked(count)
+
+    def _delay_locked(self, count):
+        needed = count - self.tokens
+        released = 0.0
+        for stamp, weight in self._history:
+            released += weight
+            if released >= needed:
+                return max(0.0, stamp + self.capacity / self.rate - time.monotonic())
+        return self.MIN_SLEEP
+
+    def reconfigure(self, *args, **kwargs):
+        raise NotImplementedError("Rolling-window configuration is immutable")
+
+    def reset(self):
+        with self._condition:
+            self._history.clear()
+            super().reset()
+
+    def get_wait_time(self, count=1):
+        with self._condition:
+            amount = self._validate_count(count)
+            self._refill_locked()
+            # Conservative estimate when other requests are queued.
+            return self._delay_locked(amount) + len(self._queue) * self.capacity / self.rate if self._queue else (0.0 if self.tokens >= amount else self._delay_locked(amount))
+
+
+class LeakyBucketLimiter(RateLimiter):
+    """Leaky-bucket meter expressed as free queue capacity, not a traffic shaper."""
+
+    def get_statistics(self):
+        result = super().get_statistics()
+        result["water_level"] = result["capacity"] - result["tokens"]
+        return result
+
+
+def percentile(values, fraction):
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    position = (len(ordered) - 1) * fraction
+    lower = int(position)
+    upper = min(lower + 1, len(ordered) - 1)
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+
+
+def prometheus(payload):
+    lines = []
+    for key, value in payload["statistics"].items():
+        if isinstance(value, (int, float)) and key != "created_at":
+            lines.append(f"rate_limiter_{key} {value}")
+    for key, value in payload["results"].items():
+        lines.append(f"rate_limiter_workload_{key} {value}")
+    return "\n".join(lines) + "\n"
+
+
+def dashboard(limiter, completed, total, start, color):
+    stats = limiter.get_statistics()
+    fill = stats["available_percentage"]
+    bar = "█" * int(fill * 30) + "░" * (30 - int(fill * 30))
+    accent = "\033[38;5;110m" if color else ""
+    reset = "\033[0m" if color else ""
+    return (f"{accent}RATE LIMITER / LUNAR TELEMETRY{reset}\n"
+            f"Bucket   [{bar}] {fill:6.1%}\n"
+            f"Progress {completed}/{total} | queued {stats['waiting_threads']} | grants {stats['total_grants']}\n"
+            f"Timeouts {stats['total_timeouts']} | elapsed {time.monotonic()-start:.2f}s")
+
+
+def workload(args, rate, capacity, timeout):
+    engine = {"token": RateLimiter, "leaky": LeakyBucketLimiter, "sliding": SlidingWindowLimiter}[args.algorithm]
+    limiter = engine(rate, capacity)
+    if args.weight > capacity:
+        raise ValueError("Weight exceeds capacity")
+    results = []
+    lock = threading.Lock()
+    cancel = threading.Event()
+    start = time.monotonic()
+    errors = []
+    jobs = collections.deque(range(args.requests))
+    def worker(index):
+        try:
+            while not cancel.is_set():
+                with lock:
+                    if not jobs:
+                        return
+                    job = jobs.popleft()
+                began = time.monotonic()
+                allowed = limiter.wait_for_tokens(args.weight, timeout, cancel)
+                item = {"worker": index, "request": job + 1, "allowed": allowed,
+                        "wait_seconds": time.monotonic() - began}
+                with lock:
+                    results.append(item)
+        except Exception as exc:
+            with lock:
+                errors.append(str(exc))
+            cancel.set()
+    threads = [threading.Thread(target=worker, args=(i+1,)) for i in range(min(args.workers, args.requests))]
+    for thread in threads:
+        thread.start()
+    try:
+        while any(thread.is_alive() for thread in threads):
+            if args.dashboard and sys.stderr.isatty():
+                with lock:
+                    completed = len(results)
+                print("\033[2J\033[H" + dashboard(limiter, completed, args.requests, start, not args.no_color), file=sys.stderr, flush=True)
+            for thread in threads:
+                thread.join(0.02)
+    except KeyboardInterrupt:
+        cancel.set()
+        for thread in threads:
+            thread.join()
+        return 130
+    if errors:
+        raise RuntimeError("; ".join(errors))
+    elapsed = time.monotonic() - start
+    waits = [item["wait_seconds"] for item in results]
+    allowed = sum(item["allowed"] for item in results)
+    payload = {"configuration": {"algorithm": args.algorithm, "rate_per_second": rate, "capacity": capacity, "requests": args.requests, "workers": args.workers, "timeout_seconds": timeout, "weight": args.weight},
+               "results": {"allowed": allowed, "denied": len(results)-allowed, "elapsed_seconds": elapsed, "throughput": allowed / elapsed if elapsed else 0, "mean_wait_seconds": statistics.mean(waits) if waits else 0, "max_wait_seconds": max(waits, default=0), "p50_seconds": percentile(waits, .5), "p95_seconds": percentile(waits, .95), "p99_seconds": percentile(waits, .99)},
+               "statistics": limiter.get_statistics(), "requests": sorted(results, key=lambda x:x["request"])}
+    if args.format == "json":
+        output = json.dumps(payload, indent=2)
+    elif args.format == "csv":
+        stream = io.StringIO()
+        writer = csv.DictWriter(stream, fieldnames=["worker", "request", "allowed", "wait_seconds"])
+        writer.writeheader()
+        writer.writerows(payload["requests"])
+        output = stream.getvalue()
+    elif args.format == "prometheus":
+        output = prometheus(payload)
+    else:
+        output = dashboard(limiter, len(results), args.requests, start, not args.no_color and sys.stdout.isatty()) + "\n" + "\n".join(f"{key:24} {value:.6g}" for key,value in payload["results"].items())
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as handle:
+            handle.write(output + ("" if output.endswith("\n") else "\n"))
+    else:
+        print(output)
+    return 0
+
+
+class RegressionTests(unittest.TestCase):
+    def test_tiny_tokens(self):
+        limiter = RateLimiter(1e-20, 1e-15)
+        self.assertTrue(limiter.consume(1e-15))
+        self.assertFalse(limiter.consume(1e-15))
+
+    def test_expired_waiter(self):
+        limiter = RateLimiter(1, 1)
+        limiter.consume()
+        outcome = []
+        thread = threading.Thread(target=lambda: outcome.append(limiter.wait_for_tokens(1, .05)))
+        thread.start()
+        until = time.monotonic() + 1
+        while not limiter.get_statistics()["waiting_threads"] and time.monotonic() < until:
+            time.sleep(.001)
+        with limiter._condition:
+            time.sleep(.06)
+            limiter.tokens = 1
+        thread.join(1)
+        self.assertEqual(outcome, [False])
+
+    def test_sliding(self):
+        limiter = SlidingWindowLimiter(10, 1)
+        self.assertTrue(limiter.consume())
+        self.assertFalse(limiter.consume())
+        self.assertTrue(limiter.wait_for_tokens(1, .5))
+
+    def test_leaky(self):
+        limiter = LeakyBucketLimiter(1, 2)
+        limiter.consume()
+        self.assertGreater(limiter.get_statistics()["water_level"], .9)
+
+    def test_percentile(self):
+        self.assertEqual(percentile([1, 2, 3], .5), 2)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Thread-safe FIFO token-bucket rate limiter")
     parser.add_argument("--test", action="store_true")
@@ -462,9 +660,15 @@ def main(argv=None) -> int:
     parser.add_argument("--requests", type=int, default=20)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--timeout", type=float, default=5)
+    parser.add_argument("--algorithm", choices=["token", "leaky", "sliding"], default="token")
+    parser.add_argument("--weight", type=float, default=1)
+    parser.add_argument("--dashboard", action="store_true")
+    parser.add_argument("--no-color", action="store_true")
+    parser.add_argument("--format", choices=["json", "csv", "prometheus", "text"], default="json")
+    parser.add_argument("--output")
     args = parser.parse_args(argv)
     if args.test:
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(RateLimiterTests)
+        suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls) for cls in (RateLimiterTests, RegressionTests))
         return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
     if args.requests < 0 or args.workers < 1:
         parser.error("--requests must be nonnegative and --workers must be positive")
@@ -474,7 +678,11 @@ def main(argv=None) -> int:
         timeout = RateLimiter._nonnegative_number(args.timeout, "Timeout")
     except ValueError as exc:
         parser.error(str(exc))
-    return demo(rate, capacity, args.requests, args.workers, timeout)
+    try:
+        args.weight = RateLimiter._positive_number(args.weight, "Weight")
+        return workload(args, rate, capacity, timeout)
+    except (ValueError, RuntimeError, OSError) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":
